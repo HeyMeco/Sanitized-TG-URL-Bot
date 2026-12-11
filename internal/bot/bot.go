@@ -19,6 +19,7 @@ import (
 	"sanitizetelebot/internal/media"
 	"sanitizetelebot/internal/obs"
 	"sanitizetelebot/internal/settings"
+	"sanitizetelebot/internal/version"
 )
 
 const (
@@ -463,7 +464,7 @@ func (a *App) handleInlineQuery(c tele.Context) error {
 
 func (a *App) handleStartOrHelp(c tele.Context) error {
 	helpText := strings.Join([]string{
-		"<b>Sanitized URL Bot</b>",
+		"<b>Sanitized URL Bot v" + html.EscapeString(version.Version) + "</b>",
 		"",
 		"Send or forward any link and I'll strip tracking parameters, unwrap redirects, and attach clean media (Instagram, TikTok, X, Reddit) directly in RAM.",
 		"",

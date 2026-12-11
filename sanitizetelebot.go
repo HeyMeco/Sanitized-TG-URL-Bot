@@ -21,6 +21,7 @@ import (
 	"sanitizetelebot/internal/netutil"
 	"sanitizetelebot/internal/obs"
 	"sanitizetelebot/internal/settings"
+	"sanitizetelebot/internal/version"
 )
 
 const (
@@ -112,6 +113,7 @@ func main() {
 	stopHealth := obs.StartHealthServer(healthAddr, metrics, budget.InUse, logger)
 
 	logger.Info("connected to Telegram; listening for messages",
+		"version", version.Version,
 		"bot", "@"+tb.Me.Username,
 		"id", tb.Me.ID,
 		"workers", workers,

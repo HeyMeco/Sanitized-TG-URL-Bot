@@ -12,6 +12,7 @@ import (
 
 	"sanitizetelebot/internal/media"
 	"sanitizetelebot/internal/netutil"
+	"sanitizetelebot/internal/version"
 )
 
 const DefaultRedditProxy = "rxddit.com"
@@ -123,7 +124,7 @@ func (rd *Reddit) fetchPostMedia(ctx context.Context, u *url.URL, budget *media.
 	if err != nil {
 		return nil, "", err
 	}
-	req.Header.Set("User-Agent", "SanitizedTGURLBot/2.0 (by /u/sanitizeurlbot)")
+	req.Header.Set("User-Agent", "SanitizedTGURLBot/"+version.Version+" (by /u/sanitizeurlbot)")
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := rd.HTTP.Do(req)
