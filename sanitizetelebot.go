@@ -29,9 +29,13 @@ type TikwmResponse struct {
 
 // Data holds the actual data from TikwmResponse
 type Data struct {
-	Images []string `json:"images"`
-	Title  string   `json:"title"` // Post caption.
-	Author struct {
+	Images   []string `json:"images"`
+	Play     string   `json:"play"`    // Regular-quality video URL.
+	HDPlay   string   `json:"hdplay"`  // HD video URL (signed, expires after a few hours).
+	HDSize   int64    `json:"hd_size"` // Size of the HD video in bytes.
+	Duration int      `json:"duration"`
+	Title    string   `json:"title"` // Post caption.
+	Author   struct {
 		UniqueID string `json:"unique_id"`
 		Nickname string `json:"nickname"`
 	} `json:"author"`
@@ -40,6 +44,17 @@ type Data struct {
 // tikTokNote describes a TikTok post for the media caption.
 func tikTokNote(d Data) string {
 	return postNote("TikTok", d.Author.UniqueID, d.Title)
+}
+
+// TikmateResponse represents the JSON response from the TikMate lookup API.
+type TikmateResponse struct {
+	Success bool   `json:"success"`
+	Message string `json:"message"`
+	ID      string `json:"id"`
+	Token   string `json:"token"`    // Regular-quality download token.
+	HDToken string `json:"hd_token"` // HD download token.
+	Desc    string `json:"desc"`
+	Author  string `json:"author_id"`
 }
 
 // Global HTTP client for making external requests with a timeout.
@@ -54,10 +69,11 @@ var videoHTTPClient = &http.Client{
 
 // mediaFile is a downloaded photo or video waiting to be sent to Telegram.
 type mediaFile struct {
-	Path    string
-	IsVideo bool
-	Width   int
-	Height  int
+	Path     string
+	IsVideo  bool
+	Width    int
+	Height   int
+	Duration int // Seconds; 0 if unknown.
 }
 
 // sanitizeResult is everything sanitizeURL found out about a message.
@@ -67,6 +83,7 @@ type sanitizeResult struct {
 	Media        []mediaFile // Downloaded media (TikTok photos, Instagram posts) to send as an album.
 	MediaNotes   []string    // Extra caption lines describing the media (e.g. Instagram author and caption).
 	OriginalURLs []string
+	HDVideoLinks map[int]string // Index into OriginalURLs -> HD video download link.
 }
 
 // Constants for various strings and configurations
@@ -89,7 +106,12 @@ const (
 	tiktokHostSuffix       = "tiktok.com" // Used with strings.HasSuffix
 	tiktokPhotoPathSegment = "/photo/"
 	tiktokLivePathSegment  = "/live"
-	tiktokCleanHost        = "vm.dstn.to"
+	tiktokVideoPathSegment = "/video/"
+	tiktokCleanHost        = "tnktok.com"
+	tikwmAPIURL            = "https://www.tikwm.com/api/" // The bare tikwm.com/api redirects via plain http.
+
+	// browserUserAgent is sent to the TikTok download services, which reject Go's default.
+	browserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 	xComHost   = "x.com"
 	fixupXHost = "fixupx.com"
@@ -216,7 +238,7 @@ func handleTextMessage(c tele.Context, b *tele.Bot) error {
 	}
 
 	if len(res.OriginalURLs) > 0 {
-		buttons := createURLButtons(res.OriginalURLs)
+		buttons := createURLButtons(res.OriginalURLs, res.HDVideoLinks)
 		sendOpts.ReplyMarkup = &tele.ReplyMarkup{InlineKeyboard: buttons}
 	}
 
@@ -460,10 +482,31 @@ func sanitizeURL(text string, fetchMedia bool) (sanitizeResult, error) {
 					currentWordSanitized = true
 				}
 
+				// --- TikTok Video Download (before the host is rewritten) ---
+				if fetchMedia && strings.HasSuffix(parsedURL.Host, tiktokHostSuffix) && strings.Contains(parsedURL.Path, tiktokVideoPathSegment) {
+					videoURL := *parsedURL
+					videoURL.RawQuery = ""
+					video, hdURL, note, fetchErr := fetchTikTokVideo(videoURL.String())
+					if fetchErr != nil {
+						log.Printf("Warning: Failed to fetch TikTok video for '%s': %v. Falling back to link only.", videoURL.String(), fetchErr)
+					} else {
+						res.Media = append(res.Media, video)
+						if note != "" {
+							res.MediaNotes = append(res.MediaNotes, note)
+						}
+						if hdURL != "" {
+							if res.HDVideoLinks == nil {
+								res.HDVideoLinks = make(map[int]string)
+							}
+							res.HDVideoLinks[len(res.OriginalURLs)-1] = hdURL
+						}
+					}
+				}
+
 				// --- Special Domain Replacements ---
 				if strings.HasSuffix(parsedURL.Host, tiktokHostSuffix) { // TikTok non-photo/live
 					if !strings.Contains(parsedURL.Path, tiktokPhotoPathSegment) && !strings.Contains(parsedURL.Path, tiktokLivePathSegment) {
-						if parsedURL.Host != tiktokCleanHost && strings.Contains(parsedURL.Path, "/video/") {
+						if parsedURL.Host != tiktokCleanHost && strings.Contains(parsedURL.Path, tiktokVideoPathSegment) {
 							parsedURL.Host = tiktokCleanHost
 							processedWord = parsedURL.String()
 							currentWordSanitized = true
@@ -627,12 +670,12 @@ func downloadMedia(mediaURL string, opts mediaDownload) (string, error) {
 // fetchTikTokPhotos downloads a TikTok photo post and returns the file paths
 // plus a caption note (author and post text).
 func fetchTikTokPhotos(photoPostURL string) ([]string, string, error) {
-	apiURL := fmt.Sprintf("https://tikwm.com/api?url=%s&hd=1&cursor=0", url.QueryEscape(photoPostURL))
+	apiURL := fmt.Sprintf("%s?url=%s&hd=1&cursor=0", tikwmAPIURL, url.QueryEscape(photoPostURL))
 	req, err := http.NewRequest("GET", apiURL, nil)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to create request for tikwm API: %w", err)
 	}
-	// req.Header.Set("User-Agent", "...") // Optional: if tikwm API requires it
+	req.Header.Set("User-Agent", browserUserAgent)
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
@@ -703,27 +746,186 @@ func fetchTikTokPhotos(photoPostURL string) ([]string, string, error) {
 	return successfulPaths, tikTokNote(tikwmResp.Data), nil
 }
 
-func createURLButtons(urls []string) [][]tele.InlineButton {
-	if len(urls) == 0 {
-		return nil
+// fetchTikTokVideo downloads the regular-quality video of a TikTok post via
+// tikwm, falling back to TikMate. It also returns an HD download link for a
+// button (may be empty; it expires after a few hours) and a caption note.
+func fetchTikTokVideo(videoPostURL string) (video mediaFile, hdURL, note string, err error) {
+	video, hdURL, note, tikwmErr := fetchTikTokVideoTikwm(videoPostURL)
+	if tikwmErr == nil {
+		return video, hdURL, note, nil
 	}
-	rows := make([][]tele.InlineButton, 0, len(urls)) // Pre-allocate
-	for i, u := range urls {
-		// Ensure URL is valid for Telegram button (absolute, well-formed)
-		// Telegram might reject malformed URLs. url.Parse check could be added here if needed.
-		parsedU, err := url.ParseRequestURI(u)
-		if err != nil || !parsedU.IsAbs() {
-			log.Printf("Warning: Skipping invalid URL for button '%s': %v", u, err)
+	log.Printf("tikwm video download failed for %s: %v. Trying TikMate.", videoPostURL, tikwmErr)
+
+	video, hdURL, note, tikmateErr := fetchTikTokVideoTikmate(videoPostURL)
+	if tikmateErr == nil {
+		return video, hdURL, note, nil
+	}
+	return mediaFile{}, "", "", fmt.Errorf("tikwm: %v; tikmate: %w", tikwmErr, tikmateErr)
+}
+
+func fetchTikTokVideoTikwm(videoPostURL string) (mediaFile, string, string, error) {
+	apiURL := fmt.Sprintf("%s?url=%s&hd=1", tikwmAPIURL, url.QueryEscape(videoPostURL))
+	req, err := http.NewRequest("GET", apiURL, nil)
+	if err != nil {
+		return mediaFile{}, "", "", fmt.Errorf("failed to create request for tikwm API: %w", err)
+	}
+	req.Header.Set("User-Agent", browserUserAgent)
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return mediaFile{}, "", "", fmt.Errorf("tikwm API request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return mediaFile{}, "", "", fmt.Errorf("tikwm API returned status %s", resp.Status)
+	}
+
+	var tikwmResp TikwmResponse
+	if err := json.NewDecoder(resp.Body).Decode(&tikwmResp); err != nil {
+		return mediaFile{}, "", "", fmt.Errorf("failed to decode tikwm API response: %w", err)
+	}
+	if tikwmResp.Code != 0 {
+		return mediaFile{}, "", "", fmt.Errorf("tikwm API error (code %d): %s", tikwmResp.Code, tikwmResp.Msg)
+	}
+
+	d := tikwmResp.Data
+	sdURL, hdURL := absTikwmURL(d.Play), absTikwmURL(d.HDPlay)
+
+	// Always attach the regular-quality video; only attach HD if the regular one
+	// can't be downloaded and HD fits Telegram's upload limit.
+	hdFallback := ""
+	if d.HDSize == 0 || d.HDSize <= maxVideoUploadBytes {
+		hdFallback = hdURL
+	}
+	path, err := downloadFirstVideo(sdURL, hdFallback)
+	if err != nil {
+		return mediaFile{}, "", "", err
+	}
+	return mediaFile{Path: path, IsVideo: true, Duration: d.Duration}, hdURL, tikTokNote(d), nil
+}
+
+func fetchTikTokVideoTikmate(videoPostURL string) (mediaFile, string, string, error) {
+	form := url.Values{"url": {videoPostURL}}
+	req, err := http.NewRequest("POST", "https://api.tikmate.app/api/lookup", strings.NewReader(form.Encode()))
+	if err != nil {
+		return mediaFile{}, "", "", fmt.Errorf("failed to create request for TikMate API: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("User-Agent", browserUserAgent)
+	req.Header.Set("Origin", "https://tikmate.app")
+	req.Header.Set("Referer", "https://tikmate.app/")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return mediaFile{}, "", "", fmt.Errorf("TikMate API request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return mediaFile{}, "", "", fmt.Errorf("TikMate API returned status %s", resp.Status)
+	}
+
+	var tm TikmateResponse
+	if err := json.NewDecoder(resp.Body).Decode(&tm); err != nil {
+		return mediaFile{}, "", "", fmt.Errorf("failed to decode TikMate API response: %w", err)
+	}
+	if !tm.Success || tm.ID == "" || (tm.Token == "" && tm.HDToken == "") {
+		return mediaFile{}, "", "", fmt.Errorf("TikMate API error: %s", tm.Message)
+	}
+
+	tikmateURL := func(token string) string {
+		if token == "" {
+			return ""
+		}
+		return fmt.Sprintf("https://tikmate.app/download/%s/%s.mp4", url.PathEscape(token), url.PathEscape(tm.ID))
+	}
+	sdURL, hdURL := tikmateURL(tm.Token), tikmateURL(tm.HDToken)
+
+	// The regular token sometimes yields a dummy payload (rejected by the MP4
+	// check), in which case the HD file is attached instead.
+	path, err := downloadFirstVideo(sdURL, hdURL)
+	if err != nil {
+		return mediaFile{}, "", "", err
+	}
+	return mediaFile{Path: path, IsVideo: true}, hdURL, postNote("TikTok", tm.Author, tm.Desc), nil
+}
+
+// absTikwmURL makes tikwm's sometimes-relative media URLs absolute.
+func absTikwmURL(u string) string {
+	if u == "" || strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") {
+		return u
+	}
+	return "https://www.tikwm.com/" + strings.TrimPrefix(u, "/")
+}
+
+// downloadFirstVideo tries each URL in order and returns the first valid MP4
+// that fits Telegram's upload limit.
+func downloadFirstVideo(urls ...string) (string, error) {
+	lastErr := fmt.Errorf("no video URL available")
+	for _, u := range urls {
+		if u == "" {
 			continue
 		}
-		btn := tele.InlineButton{
+		path, err := downloadMedia(u, mediaDownload{
+			dir:        videoCacheDir,
+			defaultExt: ".mp4",
+			client:     videoHTTPClient,
+			maxBytes:   maxVideoUploadBytes,
+			header:     http.Header{"User-Agent": {browserUserAgent}},
+		})
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if !isMP4(path) {
+			_ = os.Remove(path)
+			lastErr = fmt.Errorf("download from %s is not a valid MP4", u)
+			continue
+		}
+		return path, nil
+	}
+	return "", lastErr
+}
+
+// isMP4 checks for the ISO base media "ftyp" box at the start of the file.
+func isMP4(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	header := make([]byte, 8)
+	if _, err := io.ReadFull(f, header); err != nil {
+		return false
+	}
+	return string(header[4:8]) == "ftyp"
+}
+
+// createURLButtons builds one row per original link: "Original Link #n", plus an
+// "HD Video" button next to it when hdLinks has a download link for that index.
+func createURLButtons(urls []string, hdLinks map[int]string) [][]tele.InlineButton {
+	rows := make([][]tele.InlineButton, 0, len(urls))
+	for i, u := range urls {
+		// Telegram rejects malformed/relative URLs in buttons, so validate first.
+		if !isAbsURL(u) {
+			log.Printf("Warning: Skipping invalid URL for button '%s'", u)
+			continue
+		}
+		row := []tele.InlineButton{{
 			Text: fmt.Sprintf("Original Link #%d", i+1),
 			URL:  u,
+		}}
+		if hd := hdLinks[i]; isAbsURL(hd) {
+			row = append(row, tele.InlineButton{Text: "HD Video", URL: hd})
 		}
-		rows = append(rows, []tele.InlineButton{btn})
+		rows = append(rows, row)
 	}
 	if len(rows) == 0 {
-		return nil
-	} // If all URLs were invalid
+		return nil // If all URLs were invalid
+	}
 	return rows
+}
+
+func isAbsURL(u string) bool {
+	parsed, err := url.ParseRequestURI(u)
+	return err == nil && parsed.IsAbs()
 }

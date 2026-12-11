@@ -16,6 +16,7 @@ func (m mediaFile) inputMedia(caption string) tele.Inputtable {
 			File:      tele.FromDisk(m.Path),
 			Width:     m.Width,
 			Height:    m.Height,
+			Duration:  m.Duration,
 			Streaming: true,
 			Caption:   caption,
 		}
