@@ -36,7 +36,7 @@ const (
 	ytdlpEnabledEnvVar          = "YTDLP_ENABLED"
 	logLevelEnvVar              = "LOG_LEVEL"
 
-	defaultRAMBudgetMB = 256
+	defaultRAMBudgetMB = 1024
 	defaultWorkers     = 8
 )
 

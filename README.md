@@ -29,7 +29,7 @@ services:
     environment:
       - TELEGRAM_BOT_TOKEN=# Your token here
       - HEALTH_ADDR=:8080
-      - RAM_BUDGET_MB=256
+      - RAM_BUDGET_MB=1024
 ```
 
 ## Build & Run Locally
@@ -49,7 +49,7 @@ All logs use structured `log/slog` with automatic bot-token redaction.
 | `INSTAGRAM_FALLBACK_HOST` | _(empty)_ | e.g. `eeinstagram.com`: rewrite Instagram post links when local fetching is off or fails. |
 | `SETTINGS_FILE` | `settings.json` | Path for persisted per-chat `/settings`. Set to `none` for pure in-memory settings. |
 | `BOT_WORKERS` | `8` | Concurrent message worker goroutines (max 2 concurrent jobs per chat). |
-| `RAM_BUDGET_MB` | `256` | Global RAM cap for concurrent in-flight media downloads (never written to disk). |
+| `RAM_BUDGET_MB` | `1024` | Global RAM cap in MiB (default 1 GiB) for concurrent in-flight media downloads (never written to disk). |
 | `YTDLP_ENABLED` | `false` | Opt-in RAM-streaming fallback (`yt-dlp -o -`) for YouTube Shorts, Bluesky, Twitch Clips, Facebook Reels, and Threads when `yt-dlp` is on `PATH`. |
 | `HEALTH_ADDR` | _(disabled)_ | If set (e.g. `:8080`), serves `/healthz` and Prometheus `/metrics`. |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error`. |
