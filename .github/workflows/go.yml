@@ -4,9 +4,30 @@ on:
   push:
     branches:
       - main
+  pull_request:
+    branches:
+      - main
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: 1.22.1
+
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test with race detector
+        run: go test -race -v ./...
+
   build:
+    needs: test
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -17,25 +38,23 @@ jobs:
             goarch: amd64
 
     steps:
-    - name: Set up Go
-      uses: actions/setup-go@v4
-      with:
-        go-version: 1.22.1
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: 1.22.1
 
-    - name: Check out code into the Go module directory
-      uses: actions/checkout@v3
+      - name: Check out code into the Go module directory
+        uses: actions/checkout@v4
 
-    - name: Get dependencies
-      run: go get -v -t -d ./...
+      - name: Build static binary
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: go build -trimpath -ldflags="-s -w" -v -o sanitizetelebot-${{ matrix.goos }}-${{ matrix.goarch }} .
 
-    - name: Build
-      env:
-        GOOS: ${{ matrix.goos }}
-        GOARCH: ${{ matrix.goarch }}
-      run: go build -v -o sanitizetelebot-${{ matrix.goos }}-${{ matrix.goarch }} .
-      
-    - name: Upload artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: sanitizetelebot-${{ matrix.goos }}-${{ matrix.goarch }}
-        path: ./sanitizetelebot-${{ matrix.goos }}-${{ matrix.goarch }}
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanitizetelebot-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: ./sanitizetelebot-${{ matrix.goos }}-${{ matrix.goarch }}

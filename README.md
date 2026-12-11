@@ -1,78 +1,84 @@
 [![Build and Upload Artifacts](https://github.com/HeyMeco/Sanitized-TG-URL-Bot/actions/workflows/go.yml/badge.svg)](https://github.com/HeyMeco/Sanitized-TG-URL-Bot/actions/workflows/go.yml)
 # Sanitized-TG-URL-Bot
-Telegram bot written in Go that removes tracking parameters from links and makes them embed nicely.
-When a message contains a link it can clean, the bot reposts it as `@user said: <cleaned message>` (with
-buttons to the original links) and deletes the original. Instagram posts and TikTok photo posts are
-downloaded and reposted as photos, videos or albums.
 
-Add it to your Groupchat or use it private here: [@sanitizeurlbot](https://t.me/sanitizeurlbot)
+Telegram bot written in Go that strips tracking parameters, unwraps redirect wrappers, preserves message formatting & Forum Topics, and downloads supported social media **purely in RAM** (never writing media files to disk) to repost clean photos, videos, or albums.
+
+Add it to your group chat or use it privately: [@sanitizeurlbot](https://t.me/sanitizeurlbot)
 
 ## Usage
-- Send or forward a message with a link; the bot replaces it with the cleaned version.
-- Include `nocut` anywhere in the message to make the bot ignore it.
-- In groups, include `anon` to repost without the `@user said:` prefix.
-- Inline mode: type `@sanitizeurlbot <link>` in any chat to send the cleaned link yourself.
+- Send, forward, or edit a message with a link (or attach a link in a photo/video caption); the bot cleans it and reposts it with original formatting intact.
+- Include `nocut` (as a standalone word) anywhere in the message to make the bot ignore it.
+- In groups, include `anon` (as a standalone word) to repost without the `@user said:` prefix.
+- Run `/settings` (admins in groups, anyone in private chats) to toggle per-chat behavior:
+  - Delete original message, silent reposts, anonymous default, expandable captions, Original Link button, and sender/admin **🗑️ undo** button.
+  - Per-platform mode (`media` / `proxy` / `clean` / `off`) and custom X/Twitter proxy (`fixupx.com`, `fxtwitter.com`, `vxtwitter.com`).
+- Inline mode: type `@sanitizeurlbot <link>` in any chat to choose between an **Embed-Friendly Link** and a **Clean Link**.
 
-# Run the docker image
+## Run with Docker
+```bash
+docker run -d \
+  -e TELEGRAM_BOT_TOKEN=<your-token> \
+  mecoblock/sanitizetelebot
 ```
-docker run -d -e TELEGRAM_BOT_TOKEN=<your-token> mecoblock/sanitizetelebot
-```
-alternatively you can use the compose.yml:
-```
+
+Or with `compose.yml`:
+```yaml
 services:
   sanitizetelebot:
     image: mecoblock/sanitizetelebot
     environment:
-      - TELEGRAM_BOT_TOKEN=#Your token here
-networks: {}
+      - TELEGRAM_BOT_TOKEN=# Your token here
+      - HEALTH_ADDR=:8080
+      - RAM_BUDGET_MB=256
 ```
 
-# To download & run the binary
-1. Get a Telegram Bot Token from BotFather
-2. Download the lastest artifact from the actions tab
-3. Create a token.txt file and paste in your Token from Botfather
-4. Run the executable
-----
-# To build and run it yourself
-1. Get a Telegram Bot Token from BotFather
-2. Clone the Repo
-3. Open the Terminal in the project directory and type `go build .`
-4. Create a token.txt file and paste in your Token from Botfather
-5. Run the executable
+## Build & Run Locally
+1. Get a Telegram Bot Token from BotFather.
+2. Clone the repo and build: `go build .`
+3. Set `TELEGRAM_BOT_TOKEN` (or place the token in `token.txt`).
+4. Run `./sanitizetelebot`.
 
-On startup the bot logs `Connected to Telegram as @<bot> ... Listening for messages...` once the token
-has been accepted. The token is redacted from all log output.
+All logs use structured `log/slog` with automatic bot-token redaction.
 
-# Platform specifics
-Common tracking parameters (`utm_*`, `fbclid`, `gclid`, `igsh`, ...) are removed from every link; see
-`rules.go` for the full list.
-
-## X / Twitter
-`x.com` links are rewritten to `fixupx.com` so Telegram shows a proper preview.
-
-## TikTok
-- Short links (`vm.tiktok.com`, `pro.tiktok.com`) are expanded first.
-- Video links are rewritten to `vm.dstn.to` for an embeddable preview.
-- Photo posts (`/photo/`) are downloaded via tikwm.com and reposted as an album (split into parts of 10),
-  with the author and caption in an expandable quote below the link.
-
-## Instagram
-Posts, carousels (including mixed photo/video), reels and `/tv/` links are downloaded by the bot itself
-and reposted as photos, videos or an album (split into parts of 10). The author and caption are shown
-in an expandable quote below the link.
-
-The bot loads the public post page (`instagram.com/p/<shortcode>/`) like a logged-out browser and reads
-the media from the JSON Instagram embeds in it; no third-party proxy is involved. `/share/` links are
-resolved to the canonical post URL, and all query parameters except `img_index` and `q` are dropped.
-
-If a post can't be fetched (private account, login wall, rate limit, ...) the reason is logged and the
-cleaned instagram.com link is sent instead. Stories need a logged-in account, so story links are only
-cleaned.
+## Configuration
 
 | Environment variable | Default | Effect |
 | --- | --- | --- |
-| `INSTAGRAM_LOCAL_FETCH` | `true` | Set to `false` to never download Instagram media and only clean links. |
-| `INSTAGRAM_FALLBACK_HOST` | _(empty)_ | e.g. `eeinstagram.com`: rewrite post links to this host when local fetching is off or fails. |
+| `TELEGRAM_BOT_TOKEN` | _(reads `token.txt`)_ | Telegram Bot API token. |
+| `INSTAGRAM_LOCAL_FETCH` | `true` | Set to `false` to default Instagram to link-only/proxy instead of local media downloads. |
+| `INSTAGRAM_FALLBACK_HOST` | _(empty)_ | e.g. `eeinstagram.com`: rewrite Instagram post links when local fetching is off or fails. |
+| `SETTINGS_FILE` | `settings.json` | Path for persisted per-chat `/settings`. Set to `none` for pure in-memory settings. |
+| `BOT_WORKERS` | `8` | Concurrent message worker goroutines (max 2 concurrent jobs per chat). |
+| `RAM_BUDGET_MB` | `256` | Global RAM cap for concurrent in-flight media downloads (never written to disk). |
+| `YTDLP_ENABLED` | `false` | Opt-in RAM-streaming fallback (`yt-dlp -o -`) for YouTube Shorts, Bluesky, Twitch Clips, Facebook Reels, and Threads when `yt-dlp` is on `PATH`. |
+| `HEALTH_ADDR` | _(disabled)_ | If set (e.g. `:8080`), serves `/healthz` and Prometheus `/metrics`. |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error`. |
 
-To check parsing without Telegram: `go run ./cmd/igprobe <instagram url>...`, or
-`IG_LIVE_TEST=1 go test -run TestInstagramLive -v .` (downloads into a temp dir).
+## Platform Specifics
+
+All outbound HTTP requests use an SSRF-protected dialer (blocking loopback, private, and link-local IPs) and strict hostname matching. Media downloads stay strictly in RAM with a pure-Go MP4 box parser extracting accurate video width, height (including 90°/270° rotation), and duration.
+
+### General Link Cleaning
+- ClearURLs-style exact, wildcard (`utm_*`, `ga_*`, `pk_*`, `itm_*`), and domain-scoped rules (`internal/cleaner/rules.go`).
+- Unwraps redirect wrappers (`google.com/url`, `l.instagram.com`, `l.facebook.com/l.php`, `out.reddit.com`, `youtube.com/redirect`).
+- Canonicalizes Amazon product links to `https://www.amazon.<tld>/dp/<ASIN>` and expands allowlisted shortlinks (`vm.tiktok.com`, `vt.tiktok.com`, `pro.tiktok.com`, `tiktok.com/t/`, `amzn.to`, `a.co`, `redd.it`, `reddit.com/r/.../s/...`, `fb.watch`, `pin.it`, `t.co`).
+
+### Instagram
+Posts, carousels (including mixed photo/video), reels, and `/tv/` links are parsed directly from public post pages without a third-party proxy and streamed from RAM to Telegram. `/share/` links are resolved to canonical post URLs, and only `img_index` and `q` query parameters are kept.
+
+To inspect Instagram parsing without Telegram:
+```bash
+go run ./cmd/igprobe https://www.instagram.com/p/<shortcode>/
+IG_LIVE_TEST=1 go test -run TestInstagramLive -v .
+```
+
+### TikTok
+- Short links (`vm.tiktok.com`, `vt.tiktok.com`, `pro.tiktok.com`, `/t/`) are expanded first.
+- Photo posts (`/photo/`) and videos (`/video/`) are downloaded directly into RAM via `tikwm.com` (with `TikMate` fallback for videos), with an **HD Video** button when available and `tnktok.com` as the link/fallback host.
+
+### X / Twitter
+- Defaults to rewriting `x.com` / `twitter.com` to `fixupx.com` (customizable per chat to `fxtwitter.com` or `vxtwitter.com`).
+- Can be switched to `media` mode in `/settings` to download photos/videos into RAM via the FxTwitter API with automatic proxy fallback.
+
+### Reddit
+- Resolves `/r/<sub>/s/<share_id>` and `redd.it` links, strips `share_id`/`rdt`, and defaults to `rxddit.com` (or `media` mode in `/settings` for native image/gallery uploads in RAM).

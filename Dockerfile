@@ -1,16 +1,20 @@
-# Use Alpine as the base image
+# Use Alpine as the minimal runtime image with root CA certs for HTTPS
 FROM alpine:latest
 
-# Accept build argument for the binary path
+RUN apk add --no-cache ca-certificates tzdata \
+    && addgroup -S bot \
+    && adduser -S -G bot -h /app bot
+
+# Accept build argument for the pre-built static binary path
 ARG APP_BINARY
 
-WORKDIR /root/
+WORKDIR /app
 
 # Copy the pre-built binary
 COPY ${APP_BINARY} ./sanitizetelebot
+RUN chmod +x ./sanitizetelebot && chown -R bot:bot /app
 
-# Make the binary executable
-RUN chmod +x ./sanitizetelebot
+USER bot
 
 # Command to run the application
 CMD ["./sanitizetelebot"]

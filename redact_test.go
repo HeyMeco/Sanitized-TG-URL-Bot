@@ -6,12 +6,14 @@ import (
 	"log"
 	"strings"
 	"testing"
+
+	"sanitizetelebot/internal/obs"
 )
 
 func TestRedactingWriter(t *testing.T) {
 	const token = "123456:FAKE-test_token"
 	var buf bytes.Buffer
-	logger := log.New(&redactingWriter{w: &buf, secret: token}, "", 0)
+	logger := log.New(&obs.RedactingWriter{W: &buf, Secret: token}, "", 0)
 
 	err := errors.New(`telebot: Post "https://api.telegram.org/bot` + token + `/getMe": dial tcp: i/o timeout`)
 	logger.Printf("Failed to create bot: %v", err)

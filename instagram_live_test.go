@@ -1,25 +1,40 @@
 package main
 
 import (
+	"context"
 	"os"
 	"strings"
 	"testing"
+	"time"
+
+	"sanitizetelebot/internal/bot"
+	"sanitizetelebot/internal/cleaner"
+	"sanitizetelebot/internal/extractor"
+	"sanitizetelebot/internal/media"
+	"sanitizetelebot/internal/netutil"
+	"sanitizetelebot/internal/settings"
 )
 
-// TestInstagramLive runs the full fetch + download path against instagram.com.
-// It is skipped unless IG_LIVE_TEST=1, so `go test ./...` never needs network.
-// It never talks to Telegram.
+// TestInstagramLive runs the full fetch + in-RAM download path against
+// instagram.com. It is skipped unless IG_LIVE_TEST=1, so `go test ./...` never
+// needs network. It never talks to Telegram and never writes media to disk.
 //
 //	IG_LIVE_TEST=1 go test -run TestInstagramLive -v .
 func TestInstagramLive(t *testing.T) {
 	if os.Getenv("IG_LIVE_TEST") != "1" {
 		t.Skip("set IG_LIVE_TEST=1 to run against instagram.com")
 	}
-	wd, _ := os.Getwd()
-	if err := os.Chdir(t.TempDir()); err != nil {
-		t.Fatal(err)
+
+	httpClient := netutil.NewSafeClient(20 * time.Second)
+	videoClient := netutil.NewSafeClient(90 * time.Second)
+	budget := media.NewMemoryBudget(256 << 20)
+	proc := &bot.Processor{
+		Cleaner:  cleaner.Default,
+		Registry: extractor.NewRegistry(extractor.NewInstagram(httpClient, videoClient, "")),
+		HTTP:     httpClient,
+		Budget:   budget,
 	}
-	t.Cleanup(func() { os.Chdir(wd) })
+	cfg := settings.DefaultChatSettings(settings.Defaults{InstagramLocalFetch: true})
 
 	tests := []struct {
 		name, url, kinds string
@@ -34,17 +49,13 @@ func TestInstagramLive(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			res, err := sanitizeURL(tt.url, true)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer removeMediaFiles(res.Media)
+			res := proc.ProcessMessage(context.Background(), tt.url, nil, cfg, true, true)
+			defer budget.ReleaseItems(res.Media)
 
 			var kinds strings.Builder
 			for _, m := range res.Media {
-				st, err := os.Stat(m.Path)
-				if err != nil {
-					t.Fatalf("missing file: %v", err)
+				if len(m.Data) == 0 {
+					t.Fatal("empty in-RAM media payload")
 				}
 				kind := "photo"
 				if m.IsVideo {
@@ -53,11 +64,11 @@ func TestInstagramLive(t *testing.T) {
 				} else {
 					kinds.WriteByte('p')
 				}
-				t.Logf("%s %dx%d %d bytes", kind, m.Width, m.Height, st.Size())
+				t.Logf("%s %dx%d %d bytes (RAM)", kind, m.Width, m.Height, len(m.Data))
 			}
-			t.Logf("text=%q notes=%q", res.Text, res.MediaNotes)
-			if strings.Contains(res.Text, "?") && !strings.Contains(res.Text, "img_index") {
-				t.Errorf("tracking params left in %q", res.Text)
+			t.Logf("text=%q notes=%q", res.PlainText, res.MediaNotes)
+			if strings.Contains(res.PlainText, "?") && !strings.Contains(res.PlainText, "img_index") {
+				t.Errorf("tracking params left in %q", res.PlainText)
 			}
 			if kinds.String() != tt.kinds {
 				t.Errorf("media kinds = %q, want %q", kinds.String(), tt.kinds)

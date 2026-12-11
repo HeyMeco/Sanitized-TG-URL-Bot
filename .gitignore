@@ -26,8 +26,10 @@ go.work
 *token.txt
 sanitizetelebot_linux_aarch64
 
-# Media caches and build output
+# Media caches, runtime settings, and build output
 image_cache/
 video_cache/
+settings.json
+settings.json.tmp
 target/
 sanitizetelebot-*
