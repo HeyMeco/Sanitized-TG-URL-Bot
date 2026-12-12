@@ -5,4 +5,4 @@ package version
 // It can also be overridden at link time via:
 //
 //	-ldflags="-X sanitizetelebot/internal/version.Version=..."
-var Version = "4.0.0"
+var Version = "4.0.1"
