@@ -125,3 +125,30 @@ func TestBuildAlbumLinkFooterUsesOriginalLink(t *testing.T) {
 		t.Errorf("multi footer = %q", multi)
 	}
 }
+
+func TestMayProcessOnlyForActionableLinks(t *testing.T) {
+	proc := newTestProcessor()
+	cfg := settings.DefaultChatSettings(settings.Defaults{})
+
+	urlEnt := func(prefix, u string) tele.Entities {
+		return tele.Entities{{Type: tele.EntityURL, Offset: u16(prefix), Length: u16(u)}}
+	}
+
+	cases := []struct {
+		name string
+		text string
+		ent  tele.Entities
+		want bool
+	}{
+		{"plain text", "hello there, how are you?", nil, false},
+		{"clean link", "see https://example.com/page", urlEnt("see ", "https://example.com/page"), false},
+		{"tracking params", "see https://example.com/page?utm_source=x", urlEnt("see ", "https://example.com/page?utm_source=x"), true},
+		{"platform link", "https://x.com/alice/status/12345", urlEnt("", "https://x.com/alice/status/12345"), true},
+		{"nocut", "nocut https://x.com/alice/status/12345", urlEnt("nocut ", "https://x.com/alice/status/12345"), false},
+	}
+	for _, tc := range cases {
+		if got := proc.MayProcess(tc.text, tc.ent, cfg); got != tc.want {
+			t.Errorf("%s: MayProcess = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

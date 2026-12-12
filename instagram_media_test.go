@@ -125,7 +125,7 @@ func TestSanitizeURLInstagramMediaInRAM(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			proc, budget := newInstagramTestProcessor(t, "")
 			res := proc.ProcessMessage(context.Background(), tt.message, nil, cfg, true, true)
-			defer budget.ReleaseItems(res.Media)
+			defer res.Release()
 
 			if !res.WasSanitized || res.PlainText != tt.wantText {
 				t.Errorf("got text=%q sanitized=%v, want %q", res.PlainText, res.WasSanitized, tt.wantText)
@@ -147,8 +147,7 @@ func TestSanitizeURLInstagramMediaInRAM(t *testing.T) {
 			if len(res.MediaNotes) != 1 || !strings.HasPrefix(res.MediaNotes[0], tt.wantNote) {
 				t.Errorf("notes = %q, want prefix %q", res.MediaNotes, tt.wantNote)
 			}
-			budget.ReleaseItems(res.Media)
-			res.Media = nil
+			res.Release()
 			if got := budget.InUse(); got != 0 {
 				t.Errorf("RAM budget leaked %d bytes after release", got)
 			}
@@ -157,7 +156,7 @@ func TestSanitizeURLInstagramMediaInRAM(t *testing.T) {
 }
 
 func TestSanitizeURLInstagramFallback(t *testing.T) {
-	proc, budget := newInstagramTestProcessor(t, "")
+	proc, _ := newInstagramTestProcessor(t, "")
 	cfg := settings.DefaultChatSettings(settings.Defaults{InstagramLocalFetch: true})
 
 	for _, code := range []string{"missing", "gated", "unknown"} {
@@ -185,7 +184,7 @@ func TestSanitizeURLInstagramFallback(t *testing.T) {
 
 	// Successful parsing still sends media with the instagram.com link.
 	res = proc.ProcessMessage(context.Background(), "https://www.instagram.com/reel/Chunk8-jurw/", nil, cfgWithFallback, true, true)
-	defer budget.ReleaseItems(res.Media)
+	defer res.Release()
 	if res.PlainText != "https://www.instagram.com/reel/Chunk8-jurw/" || len(res.Media) != 1 {
 		t.Errorf("fallback host with success: got %+v", res)
 	}

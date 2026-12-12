@@ -22,18 +22,24 @@ const defaultMaxMediaFetchesPerMsg = 5
 
 // ProcessResult is the complete outcome of sanitizing a Telegram message.
 type ProcessResult struct {
-	RenderedHTML string          // Telegram HTML preserving original formatting
-	PlainText    string          // Plain text version (for inline results)
-	WasSanitized bool            // True if any URL changed or media was downloaded
-	Ignored      bool            // True if the message contained standalone "nocut"
-	UseAnon      bool            // True if repost should omit "@user said:"
-	Media        []media.Item    // Pure-RAM downloaded photos/videos
-	MediaNotes   []string        // Post descriptions for expandable blockquotes
-	OriginalURLs []string        // Original URLs found in the message
-	CleanedURLs  []string        // Final cleaned/rewritten URLs (aligned with OriginalURLs)
-	HDVideoLinks map[int]string  // Index into OriginalURLs -> HD download URL
-	HasVideo     bool            // True if any downloaded media item is a video
+	RenderedHTML string         // Telegram HTML preserving original formatting
+	PlainText    string         // Plain text version (for inline results)
+	WasSanitized bool           // True if any URL changed or media was downloaded
+	Ignored      bool           // True if the message contained standalone "nocut"
+	UseAnon      bool           // True if repost should omit "@user said:"
+	Media        []media.Item   // Pure-RAM downloaded photos/videos
+	MediaNotes   []string       // Post descriptions for expandable blockquotes
+	OriginalURLs []string       // Original URLs found in the message
+	CleanedURLs  []string       // Final cleaned/rewritten URLs (aligned with OriginalURLs)
+	HDVideoLinks map[int]string // Index into OriginalURLs -> HD download URL
+	HasVideo     bool           // True if any downloaded media item is a video
+
+	ram *media.MemoryBudget // Per-message child budget holding Media's RAM
 }
+
+// Release returns all RAM held for this result's media to the global budget.
+// Safe to call more than once.
+func (r *ProcessResult) Release() { r.ram.ReleaseAll() }
 
 // InlineVariant represents one option shown to a user in Telegram inline mode.
 type InlineVariant struct {
@@ -53,6 +59,40 @@ type Processor struct {
 	Metrics            *obs.Metrics
 	Logger             *slog.Logger
 	MaxMediaPerMessage int
+}
+
+// MayProcess is a cheap, network-free pre-check reporting whether
+// ProcessMessage could act on this message: it contains a URL (and no "nocut")
+// that is an expandable short link, would be changed by the local cleaner, or
+// matches an enabled platform extractor. Used to decide whether to show
+// processing feedback (👀 reaction / chat action) at all.
+func (p *Processor) MayProcess(text string, entities tele.Entities, cfg settings.ChatSettings) bool {
+	spans := entity.ExtractURLSpans(text, entities)
+	if len(spans) == 0 || entity.HasKeywordNoCut(text, spans) {
+		return false
+	}
+	cl := p.Cleaner
+	if cl == nil {
+		cl = cleaner.Default
+	}
+	for _, sp := range spans {
+		u, err := url.Parse(sp.RawURL)
+		if err != nil {
+			continue
+		}
+		if p.HTTP != nil && cleaner.ShouldExpandShortURL(u) {
+			return true
+		}
+		if c := cl.Clean(u); c.Changed {
+			return true
+		}
+		if p.Registry != nil {
+			if plat := p.Registry.Match(u); plat != nil && cfg.ModeFor(plat.Name()) != extractor.ModeOff {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ProcessMessage sanitizes every URL in text (preserving Telegram formatting
@@ -90,6 +130,9 @@ func (p *Processor) ProcessMessage(
 
 	replacements := make(map[int]string, len(spans))
 	mediaFetches := 0
+	// Per-message child budget: once this message holds RAM it never blocks
+	// waiting for more, so concurrent messages cannot deadlock each other.
+	out.ram = p.Budget.Child()
 
 	for i, sp := range spans {
 		raw := sp.RawURL
@@ -135,7 +178,7 @@ func (p *Processor) ProcessMessage(
 					Mode:       mode,
 					FetchMedia: canFetch,
 					ProxyHost:  cfg.ProxyFor(plat.Name()),
-					Budget:     p.Budget,
+					Budget:     out.ram,
 				}
 				if canFetch {
 					mediaFetches++

@@ -50,7 +50,7 @@ func TestInstagramLive(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			res := proc.ProcessMessage(context.Background(), tt.url, nil, cfg, true, true)
-			defer budget.ReleaseItems(res.Media)
+			defer res.Release()
 
 			var kinds strings.Builder
 			for _, m := range res.Media {

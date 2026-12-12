@@ -26,16 +26,17 @@ const (
 	defaultWorkers          = 8
 	defaultMaxPerChat       = 2
 	defaultJobQueueSize     = 128
+	defaultPerChatQueue     = 16
 	defaultProcessTimeout   = 110 * time.Second
 	deletePermissionBackoff = 15 * time.Minute
 )
 
 // Config configures the Telegram Bot App.
 type Config struct {
-	Workers       int
-	MaxPerChat    int
-	QueueSize     int
-	EnableYTDLP   bool
+	Workers     int
+	MaxPerChat  int
+	QueueSize   int
+	EnableYTDLP bool
 }
 
 // App ties the Telegram bot, bounded worker pool, settings store, processor,
@@ -48,12 +49,10 @@ type App struct {
 	Logger    *slog.Logger
 	Config    Config
 
-	jobs       chan func()
-	wg         sync.WaitGroup
-	chatMu     sync.Mutex
-	chatSem    map[int64]chan struct{}
-	runCtx     context.Context
-	cancelRun  context.CancelFunc
+	sched     *scheduler
+	wg        sync.WaitGroup
+	runCtx    context.Context
+	cancelRun context.CancelFunc
 }
 
 // NewApp creates an App wired with all handlers.
@@ -75,8 +74,7 @@ func NewApp(b *tele.Bot, proc *Processor, store *settings.Store, metrics *obs.Me
 		Metrics:   metrics,
 		Logger:    logger,
 		Config:    cfg,
-		jobs:      make(chan func(), cfg.QueueSize),
-		chatSem:   make(map[int64]chan struct{}),
+		sched:     newScheduler(cfg.MaxPerChat, defaultPerChatQueue, cfg.QueueSize),
 		runCtx:    ctx,
 		cancelRun: cancel,
 	}
@@ -92,14 +90,12 @@ func (a *App) Run(ctx context.Context) {
 		a.wg.Add(1)
 		go func() {
 			defer a.wg.Done()
-			for job := range a.jobs {
-				if a.Metrics != nil {
-					a.Metrics.ActiveWorkers.Add(1)
+			for {
+				j, ok := a.sched.next()
+				if !ok {
+					return
 				}
-				job()
-				if a.Metrics != nil {
-					a.Metrics.ActiveWorkers.Add(-1)
-				}
+				a.runJob(j)
 			}
 		}()
 	}
@@ -116,7 +112,9 @@ func (a *App) Run(ctx context.Context) {
 	a.cancelRun()
 	<-pollerDone
 
-	close(a.jobs)
+	if dropped := a.sched.close(); dropped > 0 {
+		a.Logger.Info("discarded queued messages on shutdown", "count", dropped)
+	}
 	drained := make(chan struct{})
 	go func() {
 		a.wg.Wait()
@@ -159,11 +157,7 @@ func (a *App) enqueueMessage(c tele.Context, isCaptionOnly bool) error {
 	}
 	chatID := msg.Chat.ID
 	job := func() {
-		sem := a.getChatSemaphore(chatID)
-		select {
-		case sem <- struct{}{}:
-			defer func() { <-sem }()
-		case <-a.runCtx.Done():
+		if a.runCtx.Err() != nil {
 			return
 		}
 		ctx, cancel := context.WithTimeout(a.runCtx, defaultProcessTimeout)
@@ -180,23 +174,33 @@ func (a *App) enqueueMessage(c tele.Context, isCaptionOnly bool) error {
 		}
 	}
 
-	select {
-	case a.jobs <- job:
-	default:
-		a.Logger.Warn("worker queue full, dropping update", "chat_id", chatID, "msg_id", msg.ID)
+	if !a.sched.submit(chatID, job) {
+		if a.Metrics != nil {
+			a.Metrics.DroppedUpdates.Add(1)
+		}
+		a.Logger.Warn("queue full, dropping update", "chat_id", chatID, "msg_id", msg.ID)
 	}
 	return nil
 }
 
-func (a *App) getChatSemaphore(chatID int64) chan struct{} {
-	a.chatMu.Lock()
-	defer a.chatMu.Unlock()
-	sem, ok := a.chatSem[chatID]
-	if !ok {
-		sem = make(chan struct{}, a.Config.MaxPerChat)
-		a.chatSem[chatID] = sem
+// runJob runs one scheduled job, keeping the worker alive if it panics.
+func (a *App) runJob(j schedJob) {
+	if a.Metrics != nil {
+		a.Metrics.ActiveWorkers.Add(1)
 	}
-	return sem
+	defer func() {
+		if r := recover(); r != nil {
+			if a.Metrics != nil {
+				a.Metrics.WorkerPanics.Add(1)
+			}
+			a.Logger.Error("worker recovered from panic", "chat_id", j.chat, "panic", r)
+		}
+		if a.Metrics != nil {
+			a.Metrics.ActiveWorkers.Add(-1)
+		}
+		a.sched.done(j.chat)
+	}()
+	j.run()
 }
 
 func (a *App) processTelegramMessage(ctx context.Context, msg *tele.Message, isCaptionOnly bool) error {
@@ -220,14 +224,17 @@ func (a *App) processTelegramMessage(ctx context.Context, msg *tele.Message, isC
 	cfg := a.Settings.Get(msg.Chat.ID)
 	isGroup := msg.FromGroup()
 
-	// Start periodic chat action + transient reaction if this message may trigger
-	// slow network extraction (video/photo download in RAM).
-	stopFeedback := a.startFeedback(ctx, msg)
-	defer stopFeedback()
+	// Start periodic chat action + transient reaction only if this message
+	// actually contains a link the pipeline will act on.
+	originalDeleted := false
+	if a.Processor.MayProcess(text, entities, cfg) {
+		stopFeedback := a.startFeedback(ctx, msg)
+		defer func() { stopFeedback(!originalDeleted) }()
+	}
 
 	fetchMedia := !isCaptionOnly
 	res := a.Processor.ProcessMessage(ctx, text, entities, cfg, fetchMedia, isGroup)
-	defer a.Processor.Budget.ReleaseItems(res.Media)
+	defer res.Release()
 	if res.Ignored || !res.WasSanitized {
 		return nil
 	}
@@ -296,7 +303,9 @@ func (a *App) processTelegramMessage(ctx context.Context, msg *tele.Message, isC
 
 	// Delete the original message when configured and permitted.
 	if cfg.DeleteOriginal && a.Settings.CanAttemptDelete(msg.Chat.ID) {
-		if err := a.Bot.Delete(msg); err != nil {
+		if err := a.Bot.Delete(msg); err == nil {
+			originalDeleted = true
+		} else {
 			if isPermissionError(err) {
 				a.Settings.MarkCannotDelete(msg.Chat.ID, deletePermissionBackoff)
 				a.Logger.Info("bot lacks delete permission in chat, backing off",
@@ -363,39 +372,48 @@ func (a *App) sendMediaBatches(chat *tele.Chat, baseHTML string, res ProcessResu
 	return nil
 }
 
-func (a *App) startFeedback(ctx context.Context, msg *tele.Message) func() {
-	// Best-effort 👀 reaction while processing; cleared on return.
-	_ = a.Bot.React(msg.Chat, msg, tele.Reactions{
-		Reactions: []tele.Reaction{{Type: "emoji", Emoji: "👀"}},
-	})
-	a.notifyAction(msg.Chat, tele.Typing, msg.ThreadID)
-
-	stopCh := make(chan struct{})
-	doneCh := make(chan struct{})
+// startFeedback shows a 👀 reaction and a periodic "typing" action while a
+// message is processed. All Telegram calls run in order on one background
+// goroutine, so a slow Telegram API never holds up the worker. The returned
+// stop function never blocks; clearReaction=false skips removing the reaction
+// (e.g. when the original message was deleted).
+func (a *App) startFeedback(ctx context.Context, msg *tele.Message) (stop func(clearReaction bool)) {
+	stopCh := make(chan bool, 1)
 	go func() {
-		defer close(doneCh)
+		_ = a.Bot.React(msg.Chat, msg, tele.Reactions{
+			Reactions: []tele.Reaction{{Type: "emoji", Emoji: "👀"}},
+		})
+		a.notifyAction(msg.Chat, tele.Typing, msg.ThreadID)
+
 		ticker := time.NewTicker(4 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ticker.C:
 				a.notifyAction(msg.Chat, tele.Typing, msg.ThreadID)
-			case <-stopCh:
+			case clear := <-stopCh:
+				if clear {
+					_ = a.Bot.React(msg.Chat, msg, tele.Reactions{Reactions: []tele.Reaction{}})
+				}
 				return
 			case <-ctx.Done():
+				// A stop request may have raced with ctx cancellation; honor it.
+				clear := true
+				select {
+				case clear = <-stopCh:
+				default:
+				}
+				if clear {
+					_ = a.Bot.React(msg.Chat, msg, tele.Reactions{Reactions: []tele.Reaction{}})
+				}
 				return
 			}
 		}
 	}()
 
 	var once sync.Once
-	return func() {
-		once.Do(func() {
-			close(stopCh)
-			<-doneCh
-			// Clear reaction if the original message still exists (e.g. if DeleteOriginal is off or no-op).
-			_ = a.Bot.React(msg.Chat, msg, tele.Reactions{Reactions: []tele.Reaction{}})
-		})
+	return func(clearReaction bool) {
+		once.Do(func() { stopCh <- clearReaction })
 	}
 }
 

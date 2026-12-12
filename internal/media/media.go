@@ -6,6 +6,7 @@ package media
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -79,12 +80,25 @@ type DownloadOptions struct {
 
 // MemoryBudget caps total concurrent in-flight RAM held by downloaded media
 // across all workers so spikes cannot OOM small containers.
+//
+// To stay deadlock-free, each message draws from its own child budget (see
+// Child): a child that already holds RAM never blocks waiting for more, it
+// fails fast instead. Only holders of nothing ever wait, and every holder
+// keeps making progress, so two messages can never wait on each other.
 type MemoryBudget struct {
 	mu    sync.Mutex
 	cond  *sync.Cond
 	max   int64
 	inUse int64
+
+	// Child-only fields.
+	parent    *MemoryBudget
+	acquireMu sync.Mutex // serializes a child's acquisitions
 }
+
+// ErrBudgetBusy is returned when a child budget that already holds RAM cannot
+// get more without waiting.
+var ErrBudgetBusy = errors.New("RAM budget busy")
 
 // NewMemoryBudget creates a RAM budget with a maximum byte capacity.
 func NewMemoryBudget(maxBytes int64) *MemoryBudget {
@@ -93,10 +107,27 @@ func NewMemoryBudget(maxBytes int64) *MemoryBudget {
 	return b
 }
 
+// Child returns a per-message view of b. Reservations made through the child
+// count against b. While the child holds nothing, Acquire waits for RAM as
+// usual; once it holds any, further Acquire calls only succeed if RAM is free
+// right now. Call ReleaseAll on the child when the message is done.
+func (b *MemoryBudget) Child() *MemoryBudget {
+	if b == nil {
+		return nil
+	}
+	return &MemoryBudget{parent: b}
+}
+
 // Acquire reserves n bytes (or waits until available or ctx cancels).
 // A request larger than max is rejected immediately.
 func (b *MemoryBudget) Acquire(ctx context.Context, n int64) error {
-	if b == nil || b.max <= 0 || n <= 0 {
+	if b == nil || n <= 0 {
+		return nil
+	}
+	if b.parent != nil {
+		return b.acquireChild(ctx, n)
+	}
+	if b.max <= 0 {
 		return nil
 	}
 	if n > b.max {
@@ -126,18 +157,76 @@ func (b *MemoryBudget) Acquire(ctx context.Context, n int64) error {
 	return nil
 }
 
+// TryAcquire reserves n bytes only if they are available right now.
+func (b *MemoryBudget) TryAcquire(n int64) bool {
+	if b == nil || n <= 0 {
+		return true
+	}
+	if b.parent != nil {
+		return b.acquireChild(context.Background(), n) == nil
+	}
+	if b.max <= 0 {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.inUse+n > b.max {
+		return false
+	}
+	b.inUse += n
+	return true
+}
+
+func (b *MemoryBudget) acquireChild(ctx context.Context, n int64) error {
+	b.acquireMu.Lock()
+	defer b.acquireMu.Unlock()
+
+	b.mu.Lock()
+	holding := b.inUse > 0
+	b.mu.Unlock()
+
+	if holding {
+		if !b.parent.TryAcquire(n) {
+			return ErrBudgetBusy
+		}
+	} else if err := b.parent.Acquire(ctx, n); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	b.inUse += n
+	b.mu.Unlock()
+	return nil
+}
+
 // Release returns n reserved bytes to the RAM budget.
 func (b *MemoryBudget) Release(n int64) {
 	if b == nil || n <= 0 {
 		return
 	}
 	b.mu.Lock()
+	if n > b.inUse && b.parent != nil {
+		n = b.inUse // never release more than this child holds
+	}
 	b.inUse -= n
 	if b.inUse < 0 {
 		b.inUse = 0
 	}
-	b.cond.Broadcast()
+	if b.cond != nil {
+		b.cond.Broadcast()
+	}
 	b.mu.Unlock()
+	if b.parent != nil {
+		b.parent.Release(n)
+	}
+}
+
+// ReleaseAll returns everything b holds. Mainly for child budgets once their
+// message has been sent.
+func (b *MemoryBudget) ReleaseAll() {
+	if b == nil {
+		return
+	}
+	b.Release(b.InUse())
 }
 
 // ReleaseItems returns the RAM accounted for by items back to the budget.
@@ -237,10 +326,9 @@ func DownloadToMemory(ctx context.Context, mediaURL string, opts DownloadOptions
 
 	if opts.Budget != nil && reserved > 0 {
 		actual := int64(len(data))
+		// actual <= reserved always: the body is capped by ContentLength or MaxBytes.
 		if diff := reserved - actual; diff > 0 {
 			opts.Budget.Release(diff)
-		} else if diff < 0 {
-			_ = opts.Budget.Acquire(ctx, -diff)
 		}
 	}
 

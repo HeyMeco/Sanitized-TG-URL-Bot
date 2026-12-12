@@ -50,6 +50,8 @@ type Metrics struct {
 	MediaItemsSent    atomic.Int64
 	ErrorsTotal       atomic.Int64
 	ActiveWorkers     atomic.Int64
+	DroppedUpdates    atomic.Int64 // Messages rejected because their chat's or the global queue was full
+	WorkerPanics      atomic.Int64
 
 	mu       sync.RWMutex
 	outcomes map[string]*atomic.Int64 // key: "platform|outcome"
@@ -99,6 +101,10 @@ func (m *Metrics) RenderPrometheus(w io.Writer, ramInUseBytes int64) {
 	fmt.Fprintf(w, "sanitizebot_media_items_sent_total %d\n", m.MediaItemsSent.Load())
 	fmt.Fprintf(w, "# TYPE sanitizebot_errors_total counter\n")
 	fmt.Fprintf(w, "sanitizebot_errors_total %d\n", m.ErrorsTotal.Load())
+	fmt.Fprintf(w, "# TYPE sanitizebot_dropped_updates_total counter\n")
+	fmt.Fprintf(w, "sanitizebot_dropped_updates_total %d\n", m.DroppedUpdates.Load())
+	fmt.Fprintf(w, "# TYPE sanitizebot_worker_panics_total counter\n")
+	fmt.Fprintf(w, "sanitizebot_worker_panics_total %d\n", m.WorkerPanics.Load())
 	fmt.Fprintf(w, "# TYPE sanitizebot_active_workers gauge\n")
 	fmt.Fprintf(w, "sanitizebot_active_workers %d\n", m.ActiveWorkers.Load())
 	fmt.Fprintf(w, "# TYPE sanitizebot_ram_download_bytes gauge\n")
